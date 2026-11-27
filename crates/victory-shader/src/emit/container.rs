@@ -179,9 +179,9 @@ pub(crate) struct Psv<'a> {
     pub prims: &'a [SigElement],
     /// Mesh: its state and the group-shared bytes it declares.
     pub mesh: Option<(super::shader::Mesh, u32)>,
-    /// Geometry (triangles in, triangle strips out on stream 0): its
-    /// maximum vertex count. `flag`: writes `SV_Position`.
-    pub geometry: Option<u32>,
+    /// Geometry: input primitive, output topology, stream mask, maximum
+    /// vertex count, instances. `flag`: writes `SV_Position`.
+    pub geometry: Option<super::shader::Geometry>,
     pub bindings: &'a [Binding],
     /// Compute: thread-group size and required wave size.
     pub threads: [u32; 3],
@@ -235,14 +235,14 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         info[27] = mesh.topology;
         info[30] = p.prims.len() as u8;
     }
-    if let Some(max_vertices) = p.geometry {
-        // Input primitive (3: triangles), output topology (5: triangle
-        // strips), stream mask, position written; the vertex maximum.
-        info[0..4].copy_from_slice(&3u32.to_le_bytes());
-        info[4..8].copy_from_slice(&5u32.to_le_bytes());
-        info[8..12].copy_from_slice(&1u32.to_le_bytes());
+    if let Some(g) = p.geometry {
+        // Input primitive, output topology, stream mask, position written;
+        // the vertex maximum.
+        info[0..4].copy_from_slice(&g.input_primitive.to_le_bytes());
+        info[4..8].copy_from_slice(&g.output_topology.to_le_bytes());
+        info[8..12].copy_from_slice(&g.stream_mask.to_le_bytes());
         info[12] = u8::from(p.flag);
-        info[26..28].copy_from_slice(&(max_vertices as u16).to_le_bytes());
+        info[26..28].copy_from_slice(&(g.max_vertices as u16).to_le_bytes());
     }
     out.extend(info);
     u32s(&mut out, &[p.bindings.len() as u32]);
@@ -492,9 +492,9 @@ mod tests {
             wave_size: None,
         });
         recovered[1].interp = 2;
-        super::super::vertex_output_interpolation(&psv, &mut recovered).unwrap();
+        super::super::psv_interpolation(&psv, 1, None, &mut recovered).unwrap();
         assert_eq!(recovered.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1, 2]);
-        assert!(super::super::vertex_output_interpolation(&psv[..psv.len() - 1], &mut recovered)
+        assert!(super::super::psv_interpolation(&psv[..psv.len() - 1], 1, None, &mut recovered)
             .is_err());
     }
 

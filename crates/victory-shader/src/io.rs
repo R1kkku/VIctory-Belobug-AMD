@@ -31,8 +31,10 @@
 //! bit 7 are per-primitive outputs. One lane sends the output counts
 //! (`s_sendmsg` GS_ALLOC_REQ, m0 = vertices | primitives << 12).
 
+use std::collections::HashMap;
+
 use crate::ShaderError;
-use crate::gfx10::{Fields, Operand};
+use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{Exit, Inst, Program, Reg, Value, operand_reads};
 use crate::native::{HwStage, NativeProgram, PsInput, StageIo, Usage};
 use crate::resource::Site;
@@ -190,6 +192,12 @@ pub struct Io {
     /// Compute: how many SGPRs the hardware initializes
     /// ([`ComputeIo::initialized_sgprs`](crate::native::ComputeIo::initialized_sgprs)).
     pub initialized_sgprs: Option<u8>,
+    /// Geometry stage: ES-GS LDS reads (`ds_read_b32` / `ds_read2_b32`) raised
+    /// to `(input_vertex_index, byte_offset)` pairs (one per dst VGPR).
+    pub gs_loads: HashMap<Site, Vec<(u32, u32)>>,
+    /// Geometry stage: GS-VS LDS writes (`ds_write_b32` / `ds_write2_b32`) raised
+    /// to output buffer dword offsets (one per data operand).
+    pub gs_stores: HashMap<Site, Vec<u32>>,
 }
 
 /// Raises the I/O of `p`, built from `native`'s patched code. Fails for
@@ -302,6 +310,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             ];
             (loaded, &[][..], &ms.outputs[..])
         }
+        (_, HwStage::Gs) => (vec![(Reg::S(3), Input::MergedWaveInfo)], &[][..], &[][..]),
         _ => return Err(unsupported(0, "I/O of this stage")),
     };
     let inputs: Vec<(Value, Input)> = p
@@ -365,6 +374,11 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         })
         .collect();
     let halves = Halves {
+        p,
+        defs: &defs,
+        phis: &phis,
+    };
+    let gs = GsAddr {
         p,
         defs: &defs,
         phis: &phis,
@@ -458,6 +472,90 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                         compressed: *compr,
                         done: *done,
                     });
+                }
+                Fields::Ds {
+                    dst,
+                    addr,
+                    data,
+                    offset0,
+                    offset1,
+                    gds,
+                } if native.stage == HwStage::Gs => {
+                    if *gds {
+                        return Err(unsupported(at, "GDS access in GS"));
+                    }
+                    let addr_val = match addr {
+                        Some(Operand::Vector { reg, .. }) => inst.read(Reg::V(*reg)),
+                        _ => None,
+                    };
+                    let single_off = u32::from(*offset0) | (u32::from(*offset1) << 8);
+                    if name.starts_with("ds_read") {
+                        let Some((vertex, base_off)) =
+                            addr_val.and_then(|v| gs.input_vertex(v, 0))
+                        else {
+                            return Err(unsupported(at, "GS LDS read with untraced address"));
+                        };
+                        let offsets = match name {
+                            "ds_read_b32" | "ds_read_b64" | "ds_read_b96" | "ds_read_b128" => {
+                                let dwords = match dst {
+                                    Some(Operand::Vector { dwords, .. }) => u32::from(*dwords),
+                                    _ => {
+                                        return Err(unsupported(at, "GS LDS read without dst VGPR"));
+                                    }
+                                };
+                                (0..dwords)
+                                    .map(|k| (vertex, base_off + single_off + k * 4))
+                                    .collect()
+                            }
+                            "ds_read2_b32" => vec![
+                                (vertex, base_off + u32::from(*offset0) * 4),
+                                (vertex, base_off + u32::from(*offset1) * 4),
+                            ],
+                            "ds_read2st64_b32" => vec![
+                                (vertex, base_off + u32::from(*offset0) * 256),
+                                (vertex, base_off + u32::from(*offset1) * 256),
+                            ],
+                            _ => return Err(unsupported(at, "GS LDS read form")),
+                        };
+                        io.gs_loads.insert(site, offsets);
+                    } else if name.starts_with("ds_write") {
+                        let Some(base_off) = addr_val.and_then(|v| gs.output_ring_base(v, 0))
+                        else {
+                            return Err(unsupported(at, "GS LDS write with untraced address"));
+                        };
+                        if base_off % 4 != 0 {
+                            return Err(unsupported(at, "unaligned GS LDS write"));
+                        }
+                        let dword_base = base_off / 4;
+                        let offsets = match name {
+                            "ds_write_b32" | "ds_write_b64" | "ds_write_b96" | "ds_write_b128" => {
+                                if single_off % 4 != 0 {
+                                    return Err(unsupported(at, "unaligned GS LDS write"));
+                                }
+                                let dwords = match data.first() {
+                                    Some(Operand::Vector { dwords, .. }) => u32::from(*dwords),
+                                    _ => {
+                                        return Err(unsupported(
+                                            at,
+                                            "GS LDS write without data VGPR",
+                                        ));
+                                    }
+                                };
+                                let first_dword = dword_base + single_off / 4;
+                                (0..dwords).map(|k| first_dword + k).collect()
+                            }
+                            "ds_write2_b32" => vec![
+                                dword_base + u32::from(*offset0),
+                                dword_base + u32::from(*offset1),
+                            ],
+                            "ds_write2st64_b32" => vec![
+                                dword_base + u32::from(*offset0) * 64,
+                                dword_base + u32::from(*offset1) * 64,
+                            ],
+                            _ => return Err(unsupported(at, "GS LDS write form")),
+                        };
+                        io.gs_stores.insert(site, offsets);
+                    }
                 }
                 _ => {}
             }
@@ -647,6 +745,380 @@ impl Halves<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// Traces GFX10 GS ES-GS input vertex offset VGPRs and the GS-VS output ring
+/// base VGPR back to their hardware entry inputs.
+struct GsAddr<'a> {
+    p: &'a Program,
+    defs: &'a HashMap<Value, Site>,
+    phis: &'a HashMap<Value, (usize, usize)>,
+}
+
+impl GsAddr<'_> {
+    const MAX_DEPTH: u8 = 16;
+
+    fn inst(&self, v: Value) -> Option<&Inst> {
+        let &(b, i) = self.defs.get(&v)?;
+        Some(&self.p.blocks[b].insts[i])
+    }
+
+    fn phi_agree<T: PartialEq + Copy>(&self, v: Value, f: impl Fn(Value) -> Option<T>) -> Option<T> {
+        let &(b, i) = self.phis.get(&v)?;
+        let mut out = None;
+        for &a in &self.p.blocks[b].phis[i].args {
+            if a == v {
+                continue;
+            }
+            let val = f(a)?;
+            if let Some(prev) = out {
+                if prev != val {
+                    return None;
+                }
+            } else {
+                out = Some(val);
+            }
+        }
+        out
+    }
+
+    fn scalar_const(&self, inst: &Inst, op: &Operand, depth: u8) -> Option<u32> {
+        match *op {
+            Operand::Const(c @ 128..=208) => Some(if c <= 192 {
+                u32::from(c - 128)
+            } else {
+                192i32.wrapping_sub(i32::from(c)) as u32
+            }),
+            Operand::Literal(x) => Some(x),
+            Operand::Scalar { code, .. } if code != NULL => {
+                self.scalar_val_const(inst.read(Reg::S(code))?, depth + 1)
+            }
+            _ => None,
+        }
+    }
+
+    fn scalar_val_const(&self, v: Value, depth: u8) -> Option<u32> {
+        if depth >= Self::MAX_DEPTH {
+            return None;
+        }
+        if let Some(inst) = self.inst(v)
+            && inst.name() == "s_mov_b32"
+            && inst.writes.first().map(|w| w.1) == Some(v)
+            && let Fields::Sop { src, .. } = &inst.fields
+        {
+            return self.scalar_const(inst, src.first()?, depth + 1);
+        }
+        self.phi_agree(v, |a| self.scalar_val_const(a, depth + 1))
+    }
+
+    fn unwrap_scalar_mov(&self, mut v: Value) -> Value {
+        for _ in 0..Self::MAX_DEPTH {
+            let Some(inst) = self.inst(v) else {
+                break;
+            };
+            if inst.name() == "s_mov_b32"
+                && inst.writes.first().map(|w| w.1) == Some(v)
+                && let Fields::Sop { src, .. } = &inst.fields
+                && let Some(&Operand::Scalar { code, .. }) = src.first()
+                && code != NULL
+                && let Some(next) = inst.read(Reg::S(code))
+            {
+                v = next;
+                continue;
+            }
+            break;
+        }
+        v
+    }
+
+    fn is_entry_sgpr(&self, v: Value, reg: u8) -> bool {
+        let v = self.unwrap_scalar_mov(v);
+        self.p
+            .inputs
+            .iter()
+            .any(|&(r, inp)| r == Reg::S(reg) && inp == v)
+    }
+
+    fn is_s9_or_masked(&self, v: Value) -> bool {
+        let v = self.unwrap_scalar_mov(v);
+        if self.is_entry_sgpr(v, 9) {
+            return true;
+        }
+        let Some(inst) = self.inst(v) else {
+            return false;
+        };
+        if inst.name() != "s_and_b32" {
+            return false;
+        }
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return false;
+        };
+        let (Some(a), Some(b)) = (src.first(), src.get(1)) else {
+            return false;
+        };
+        let is_s9 = |op: &Operand| match *op {
+            Operand::Scalar { code, .. } if code != NULL => {
+                inst.read(Reg::S(code)).is_some_and(|x| self.is_entry_sgpr(x, 9))
+            }
+            _ => false,
+        };
+        (is_s9(a) && self.scalar_const(inst, b, 0).is_some())
+            || (is_s9(b) && self.scalar_const(inst, a, 0).is_some())
+    }
+
+    fn is_gs_ring_load(&self, v: Value) -> bool {
+        let v = self.unwrap_scalar_mov(v);
+        let Some(inst) = self.inst(v) else {
+            return false;
+        };
+        if inst.name() != "s_load_dword" {
+            return false;
+        }
+        let Fields::Smem {
+            base: Operand::Scalar { code, .. },
+            ..
+        } = &inst.fields
+        else {
+            return false;
+        };
+        let (Some(lo), Some(hi)) = (inst.read(Reg::S(*code)), inst.read(Reg::S(*code + 1))) else {
+            return false;
+        };
+        self.is_entry_sgpr(lo, 8) && self.is_s9_or_masked(hi)
+    }
+
+    fn is_ring_s0(&self, v: Value) -> bool {
+        let v = self.unwrap_scalar_mov(v);
+        let Some(inst) = self.inst(v) else {
+            return false;
+        };
+        if !matches!(inst.name(), "s_add_i32" | "s_add_u32") {
+            return false;
+        }
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return false;
+        };
+        let (Some(a), Some(b)) = (src.first(), src.get(1)) else {
+            return false;
+        };
+        let is_shifted_ring = |op: &Operand| -> bool {
+            let Operand::Scalar { code, .. } = *op else {
+                return false;
+            };
+            if code == NULL {
+                return false;
+            }
+            let Some(val) = inst.read(Reg::S(code)).map(|x| self.unwrap_scalar_mov(x)) else {
+                return false;
+            };
+            let Some(shl) = self.inst(val) else {
+                return false;
+            };
+            if shl.name() != "s_lshl_b32" {
+                return false;
+            }
+            let Fields::Sop { src, .. } = &shl.fields else {
+                return false;
+            };
+            let Some(&Operand::Scalar { code: s, .. }) = src.first() else {
+                return false;
+            };
+            s != NULL
+                && shl.read(Reg::S(s)).is_some_and(|x| self.is_gs_ring_load(x))
+                && src.get(1).and_then(|o| self.scalar_const(shl, o, 0)) == Some(8)
+        };
+        let is_s2 = |op: &Operand| match *op {
+            Operand::Scalar { code, .. } if code != NULL => {
+                inst.read(Reg::S(code)).is_some_and(|x| self.is_entry_sgpr(x, 2))
+            }
+            _ => false,
+        };
+        (is_shifted_ring(a) && is_s2(b)) || (is_shifted_ring(b) && is_s2(a))
+    }
+
+    fn two_op_const_and_vgpr(&self, inst: &Inst, src: &[Operand]) -> Option<(u32, Value)> {
+        let (a, b) = (src.first()?, src.get(1)?);
+        if let (Some(c), &Operand::Vector { reg, .. }) = (self.scalar_const(inst, a, 0), b) {
+            return Some((c, inst.read(Reg::V(reg))?));
+        }
+        if let (Some(c), &Operand::Vector { reg, .. }) = (self.scalar_const(inst, b, 0), a) {
+            return Some((c, inst.read(Reg::V(reg))?));
+        }
+        None
+    }
+
+    fn is_mbcnt(&self, v: Value, depth: u8) -> bool {
+        if depth >= Self::MAX_DEPTH {
+            return false;
+        }
+        let Some(inst) = self.inst(v) else {
+            return self.phi_agree(v, |a| self.is_mbcnt(a, depth + 1).then_some(())).is_some();
+        };
+        let Fields::Valu(valu) = &inst.fields else {
+            return false;
+        };
+        if valu.dpp.is_some() || valu.sdwa.is_some() {
+            return false;
+        }
+        match inst.name() {
+            "v_mbcnt_lo_u32_b32" => true,
+            "v_mbcnt_hi_u32_b32" => match valu.src.get(1) {
+                Some(&Operand::Vector { reg, .. }) => inst
+                    .read(Reg::V(reg))
+                    .is_some_and(|x| self.is_mbcnt(x, depth + 1)),
+                _ => false,
+            },
+            "v_mov_b32" => match valu.src.first() {
+                Some(&Operand::Vector { reg, .. }) => inst
+                    .read(Reg::V(reg))
+                    .is_some_and(|x| self.is_mbcnt(x, depth + 1)),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn input_vertex(&self, v: Value, depth: u8) -> Option<(u32, u32)> {
+        if depth >= Self::MAX_DEPTH {
+            return None;
+        }
+        let Some(inst) = self.inst(v) else {
+            return self.phi_agree(v, |a| self.input_vertex(a, depth + 1));
+        };
+        let Fields::Valu(valu) = &inst.fields else {
+            return None;
+        };
+        if valu.dpp.is_some() {
+            return None;
+        }
+        match inst.name() {
+            "v_mov_b32" if valu.sdwa.is_none() => {
+                let &Operand::Vector { reg, .. } = valu.src.first()? else {
+                    return None;
+                };
+                self.input_vertex(inst.read(Reg::V(reg))?, depth + 1)
+            }
+            "v_and_b32" if valu.sdwa.is_none() => {
+                let (mask, inner) = self.two_op_const_and_vgpr(inst, &valu.src)?;
+                if mask != 0x0003_FFFC {
+                    return None;
+                }
+                let (vertex, off) = self.input_vertex(inner, depth + 1)?;
+                (off == 0).then_some((vertex, 0))
+            }
+            "v_add_nc_u32" | "v_add_u32" if valu.sdwa.is_none() => {
+                let (c, inner) = self.two_op_const_and_vgpr(inst, &valu.src)?;
+                let (vertex, off) = self.input_vertex(inner, depth + 1)?;
+                Some((vertex, off.wrapping_add(c)))
+            }
+            "v_lshlrev_b32" => {
+                if self.scalar_const(inst, valu.src.first()?, 0) != Some(2) {
+                    return None;
+                }
+                let &Operand::Vector { reg, .. } = valu.src.get(1)? else {
+                    return None;
+                };
+                let in_val = inst.read(Reg::V(reg))?;
+                let in_reg = self
+                    .p
+                    .inputs
+                    .iter()
+                    .find_map(|&(r, val)| (val == in_val).then_some(r))?;
+                let base = match in_reg {
+                    Reg::V(0) => 0u32,
+                    Reg::V(1) => 2u32,
+                    _ => return None,
+                };
+                let high_word = match valu.sdwa {
+                    None => false,
+                    Some(sdwa) if sdwa.dst_sel == 6 && sdwa.sext == 0 => match sdwa.src_sel[1] {
+                        4 | 6 => false,
+                        5 => true,
+                        _ => return None,
+                    },
+                    Some(_) => return None,
+                };
+                Some((base + u32::from(high_word), 0))
+            }
+            _ => None,
+        }
+    }
+
+    fn is_scaled_mbcnt(&self, v: Value, depth: u8) -> bool {
+        if self.is_mbcnt(v, depth) {
+            return true;
+        }
+        if depth >= Self::MAX_DEPTH {
+            return false;
+        }
+        let Some(inst) = self.inst(v) else {
+            return false;
+        };
+        let Fields::Valu(valu) = &inst.fields else {
+            return false;
+        };
+        if valu.dpp.is_some() || valu.sdwa.is_some() {
+            return false;
+        }
+        matches!(
+            inst.name(),
+            "v_lshlrev_b32" | "v_mul_lo_u32" | "v_mul_u32_u24"
+        ) && self
+            .two_op_const_and_vgpr(inst, &valu.src)
+            .is_some_and(|(_, inner)| self.is_mbcnt(inner, depth + 1))
+    }
+
+    fn output_ring_base(&self, v: Value, depth: u8) -> Option<u32> {
+        if depth >= Self::MAX_DEPTH {
+            return None;
+        }
+        let Some(inst) = self.inst(v) else {
+            return self.phi_agree(v, |a| self.output_ring_base(a, depth + 1));
+        };
+        let Fields::Valu(valu) = &inst.fields else {
+            return None;
+        };
+        if valu.dpp.is_some() || valu.sdwa.is_some() {
+            return None;
+        }
+        match inst.name() {
+            "v_mov_b32" => {
+                let &Operand::Vector { reg, .. } = valu.src.first()? else {
+                    return None;
+                };
+                self.output_ring_base(inst.read(Reg::V(reg))?, depth + 1)
+            }
+            "v_add_nc_u32" | "v_add_u32" => {
+                if let Some((c, inner)) = self.two_op_const_and_vgpr(inst, &valu.src) {
+                    return self
+                        .output_ring_base(inner, depth + 1)
+                        .map(|off| off.wrapping_add(c));
+                }
+                let (a, b) = (valu.src.first()?, valu.src.get(1)?);
+                let is_s0_and_mbcnt = |s: &Operand, m: &Operand| match (*s, *m) {
+                    (Operand::Scalar { code, .. }, Operand::Vector { reg, .. }) if code != NULL => {
+                        inst.read(Reg::S(code)).is_some_and(|x| self.is_ring_s0(x))
+                            && inst
+                                .read(Reg::V(reg))
+                                .is_some_and(|x| self.is_scaled_mbcnt(x, depth + 1))
+                    }
+                    _ => false,
+                };
+                (is_s0_and_mbcnt(a, b) || is_s0_and_mbcnt(b, a)).then_some(0)
+            }
+            "v_mad_u32_u24" => {
+                let &Operand::Scalar { code, .. } = valu.src.get(2)? else {
+                    return None;
+                };
+                if code == NULL || !inst.read(Reg::S(code)).is_some_and(|x| self.is_ring_s0(x)) {
+                    return None;
+                }
+                let (_, mbcnt) = self.two_op_const_and_vgpr(inst, &valu.src)?;
+                self.is_mbcnt(mbcnt, depth + 1).then_some(0)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -915,5 +1387,63 @@ mod tests {
                 (3, Input::Position(1)),
             ]
         );
+    }
+
+    #[test]
+    fn gs_es_gs_loads_and_gs_vs_stores_are_raised() {
+        let words = [
+            0x9400_FF03,
+            0x0008_0008, // 0: s_bfe_i32 s0, s3, lit(0x00080008)
+            0x92FE_8000, // 1: s_bfm_b64 exec, s0, 0
+            0x8701_FF09,
+            0x0000_00FF, // 2: s_and_b32 s1, s9, lit(0xff)
+            0xBE80_0308, // 3: s_mov_b32 s0, s8
+            0xD765_0002,
+            0x0001_00C1, // 4: v_mbcnt_lo_u32_b32 v2, -1, 0
+            0xF400_0000,
+            0xFA00_00B8, // 5: s_load_dword s0, s[0:1], 0xb8
+            0x3406_0082, // 6: v_lshlrev_b32 v3, 2, v0
+            0x3402_0282, // 7: v_lshlrev_b32 v1, 2, v1
+            0xBE81_0382, // 8: s_mov_b32 s1, 2
+            0xD766_0002,
+            0x0002_04C1, // 9: v_mbcnt_hi_u32_b32 v2, -1, v2
+            0x3410_00F9,
+            0x0586_0601, // 10: v_lshlrev_b32 v8, s1, v0 src1_sel:WORD_1
+            0x3614_06FF,
+            0x0003_FFFC, // 11: v_and_b32 v10, lit(0x3fffc), v3
+            0x360C_02FF,
+            0x0003_FFFC, // 12: v_and_b32 v6, lit(0x3fffc), v1
+            0xD8DC_0100,
+            0x0000_0006, // 13: ds_read2_b32 v[0:1], v6 offset1:1 (vtx 2)
+            0x8F00_8800, // 14: s_lshl_b32 s0, s0, 8
+            0x8100_0200, // 15: s_add_i32 s0, s0, s2
+            0xD543_000C,
+            0x0002_04FF,
+            0x0000_00F0, // 16: v_mad_u32_u24 v12, lit(0xf0), v2, s0
+            0xD8D8_0008,
+            0x0F00_0008, // 17: ds_read_b32 v15, v8 offset:8 (vtx 1)
+            0xD8DC_0504,
+            0x0A00_000A, // 18: ds_read2_b32 v[10:11], v10 offset0:4 offset1:5 (vtx 0)
+            0xD838_0B0A,
+            0x0001_000C, // 19: ds_write2_b32 v12, v0, v1 offset0:10 offset1:11
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, true, 256).unwrap();
+        let native = NativeProgram {
+            stage: HwStage::Gs,
+            wave64: true,
+            vgprs: 256,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::None,
+            code,
+        };
+        let io = raise(&p, &native).unwrap();
+        assert!(io.inputs.iter().any(|i| i.1 == Input::MergedWaveInfo));
+        assert_eq!(io.gs_loads.get(&(0, 13)), Some(&vec![(2, 0), (2, 4)]));
+        assert_eq!(io.gs_loads.get(&(0, 17)), Some(&vec![(1, 8)]));
+        assert_eq!(io.gs_loads.get(&(0, 18)), Some(&vec![(0, 16), (0, 20)]));
+        assert_eq!(io.gs_stores.get(&(0, 19)), Some(&vec![10, 11]));
     }
 }

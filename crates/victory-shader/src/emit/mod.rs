@@ -87,6 +87,8 @@ mod cube_lod_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(all(test, windows))]
+mod gs_tests;
+#[cfg(all(test, windows))]
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
@@ -416,18 +418,21 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
-        .into_iter()
-        .find(|p| {
+    let mut programs = crate::native_programs(dxil.data)?;
+    let pos = programs
+        .iter()
+        .position(|p| {
             matches!(
                 p.stage,
                 HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
             )
         })
+        .or_else(|| programs.iter().position(|p| p.stage == HwStage::Gs))
         .ok_or(ShaderError::Unsupported {
             offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
+            what: "a container without a vertex, pixel, geometry, compute or mesh program",
         })?;
+    let native = programs.swap_remove(pos);
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
@@ -742,8 +747,7 @@ fn emit_program(
     let mut outputs = sig(FourCC::OSG1)?;
     // Interpolation as DXC declares it by default; pixel inputs that are
     // read get the mode their barycentrics say.
-    let interpolated = if pixel { &mut inputs } else { &mut outputs };
-    for e in interpolated {
+    let default_interp = |e: &mut container::SigElement| {
         e.interp = match (e.kind, e.comp) {
             (3, _) => 4,
             // Constant, as DXC declares it (the AMD compiler crashed on a
@@ -755,12 +759,21 @@ fn emit_program(
             (0, _) => 1,
             _ => 0,
         };
+    };
+    if native.stage == HwStage::Gs {
+        inputs.iter_mut().for_each(default_interp);
+        outputs.iter_mut().for_each(default_interp);
+    } else {
+        let interpolated = if pixel { &mut inputs } else { &mut outputs };
+        interpolated.iter_mut().for_each(default_interp);
     }
     // (DexNom/VIctory 5f4c3df4.)
-    if native.stage == HwStage::Vs
-        && let Some(psv) = c.part(FourCC::PSV0)
-    {
-        vertex_output_interpolation(psv.data, &mut outputs)?;
+    if let Some(psv) = c.part(FourCC::PSV0) {
+        if native.stage == HwStage::Vs {
+            psv_interpolation(psv.data, 1, None, &mut outputs)?;
+        } else if native.stage == HwStage::Gs {
+            psv_interpolation(psv.data, 2, Some(&mut inputs), &mut outputs)?;
+        }
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
@@ -794,17 +807,23 @@ fn emit_program(
         }
         _ => 0,
     };
-    let l = lower::lower(&lower::Parts {
-        native,
-        p,
-        st,
-        io,
-        res,
-        inputs,
-        outputs,
-        prims,
-        mesh_stride,
-    })?;
+    let geometry = (native.stage == HwStage::Gs)
+        .then(|| geometry_state(c))
+        .transpose()?;
+    let l = lower::lower_with_geometry(
+        &lower::Parts {
+            native,
+            p,
+            st,
+            io,
+            res,
+            inputs,
+            outputs,
+            prims,
+            mesh_stride,
+        },
+        geometry,
+    )?;
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
@@ -831,11 +850,59 @@ fn emit_program(
     Ok((shader, wave_size))
 }
 
-/// The title's vertex output interpolation lives in PSV0. A float packed
-/// beside an integer can be explicitly constant, as can a float on its own.
-/// OSG1 supplies the physical rows and columns used to match both tables.
-fn vertex_output_interpolation(
+/// Reads the geometry shader state from `PSV0` (`PSVRuntimeInfo1+`, stage 2).
+fn geometry_state(c: &Container) -> Result<shader::Geometry, ShaderError> {
+    let Some(part) = c.part(FourCC::PSV0) else {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "a geometry shader without pipeline validation data",
+        });
+    };
+    let d = part.data;
+    let rsz = crate::dxbc::u32_at(d, 0)? as usize;
+    let info = rsz
+        .checked_add(4)
+        .and_then(|end| d.get(4..end))
+        .ok_or(ShaderError::Malformed(
+            "truncated geometry pipeline validation data",
+        ))?;
+    if rsz < 28 || info[24] != 2 {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "a geometry shader whose pipeline validation data is not geometry",
+        });
+    }
+    let u32_in = |at: usize| u32::from_le_bytes(info[at..at + 4].try_into().unwrap());
+    let input_primitive = u32_in(0);
+    let output_topology = u32_in(4);
+    let stream_mask = u32_in(8);
+    let max_vertices = u32::from(u16::from_le_bytes(info[26..28].try_into().unwrap()));
+    if !matches!(input_primitive, 1..=3)
+        || !matches!(output_topology, 1 | 3 | 5)
+        || stream_mask != 1
+        || max_vertices == 0
+    {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "unsupported geometry shader primitive, topology, stream mask or vertex limit",
+        });
+    }
+    Ok(shader::Geometry {
+        input_primitive,
+        output_topology,
+        stream_mask,
+        max_vertices,
+        instances: 1,
+    })
+}
+
+/// The title's vertex/geometry signature interpolation lives in PSV0. A float
+/// packed beside an integer can be explicitly constant, as can a float on its
+/// own. ISG1/OSG1 supply the physical rows and columns used to match both tables.
+fn psv_interpolation(
     mut data: &[u8],
+    stage: u8,
+    inputs: Option<&mut [container::SigElement]>,
     outputs: &mut [container::SigElement],
 ) -> Result<(), ShaderError> {
     const TRUNCATED: ShaderError =
@@ -852,7 +919,12 @@ fn vertex_output_interpolation(
     let info = take(&mut data, info_size)?;
     // PSVRuntimeInfo0 has no signature. PSVRuntimeInfo1 and later share
     // these stage and signature count fields.
-    if info.len() < 36 || info[24] != 1 || info[29] == 0 {
+    if info.len() < 36 || info[24] != stage {
+        return Ok(());
+    }
+    let in_count = usize::from(info[28]);
+    let out_count = usize::from(info[29]);
+    if (inputs.is_none() && out_count == 0) || (in_count == 0 && out_count == 0) {
         return Ok(());
     }
     let resources = size(&mut data)?;
@@ -868,27 +940,38 @@ fn vertex_output_interpolation(
     if stride < 16 {
         return Err(TRUNCATED);
     }
-    let count = usize::from(info[28]) + usize::from(info[29]);
+    let count = in_count + out_count;
     let elements = take(&mut data, count.checked_mul(stride).ok_or(TRUNCATED)?)?;
-    for record in elements.chunks_exact(stride).skip(usize::from(info[28])) {
-        let packed = record[10];
-        if packed & 0x40 == 0 {
-            continue;
+    let (in_recs, out_recs) = elements.split_at(in_count * stride);
+    let apply = |recs: &[u8], els: &mut [container::SigElement], keep_zero: bool| -> Result<(), ShaderError> {
+        for record in recs.chunks_exact(stride) {
+            let packed = record[10];
+            if packed & 0x40 == 0 {
+                continue;
+            }
+            if record[13] > 7 {
+                return Err(ShaderError::Malformed("invalid vertex output interpolation"));
+            }
+            if keep_zero && record[13] == 0 {
+                continue;
+            }
+            let first = u32::from(record[9]);
+            let rows = first..first + u32::from(record[8]);
+            for el in els.iter_mut().filter(|e| {
+                e.row.is_some_and(|r| rows.contains(&r))
+                    && e.col == ((packed >> 4) & 3)
+                    && e.cols == (packed & 15)
+                    && e.kind == record[11]
+            }) {
+                el.interp = record[13];
+            }
         }
-        if record[13] > 7 {
-            return Err(ShaderError::Malformed("invalid vertex output interpolation"));
-        }
-        let first = u32::from(record[9]);
-        let rows = first..first + u32::from(record[8]);
-        for output in outputs.iter_mut().filter(|e| {
-            e.row.is_some_and(|r| rows.contains(&r))
-                && e.col == ((packed >> 4) & 3)
-                && e.cols == (packed & 15)
-                && e.kind == record[11]
-        }) {
-            output.interp = record[13];
-        }
+        Ok(())
+    };
+    if let Some(ins) = inputs {
+        apply(in_recs, ins, true)?;
     }
+    apply(out_recs, outputs, stage == 2)?;
     Ok(())
 }
 

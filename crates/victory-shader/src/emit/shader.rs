@@ -143,11 +143,15 @@ pub(crate) struct Mesh {
     pub topology: u8,
 }
 
-/// What a geometry shader declares: triangles in, triangle strips out on
-/// stream 0, one instance.
-#[derive(Debug, Clone, Copy)]
+/// What a geometry shader declares: input primitive, output topology,
+/// stream mask, maximum vertex count, and instance count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Geometry {
+    pub input_primitive: u32,
+    pub output_topology: u32,
+    pub stream_mask: u32,
     pub max_vertices: u32,
+    pub instances: u32,
 }
 
 /// The null slot every host view heap keeps at its end (0: no limit). Shaders translated while
@@ -819,6 +823,9 @@ impl Shader {
         if self.pixel {
             container::same_mode_per_row(&mut self.inputs, true);
         } else {
+            if self.geometry.is_some() {
+                container::same_mode_per_row(&mut self.inputs, false);
+            }
             container::same_mode_per_row(&mut self.outputs, false);
         }
         let sigs = if graphics {
@@ -843,10 +850,17 @@ impl Shader {
             props.push(self.m.md_value(f));
         }
         if let Some(g) = self.geometry {
-            // Input primitive (3: triangles), maximum vertices, stream
-            // mask, output topology (5: triangle strips), instances.
+            // Input primitive, maximum vertices, stream mask, output
+            // topology, instances.
             props.push(i32c(&mut self, 1));
-            let state = [3, g.max_vertices, 1, 5, 1].map(|n| Some(i32c(&mut self, n)));
+            let state = [
+                g.input_primitive,
+                g.max_vertices,
+                g.stream_mask,
+                g.output_topology,
+                g.instances,
+            ]
+            .map(|n| Some(i32c(&mut self, n)));
             props.push(self.m.md_node(state.to_vec()));
         }
         if let Some(threads) = self.threads {
@@ -971,7 +985,7 @@ impl Shader {
             outputs: &self.outputs,
             prims: &self.prims,
             mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
-            geometry: self.geometry.map(|g| g.max_vertices),
+            geometry: self.geometry,
             bindings: &bindings,
             threads: self.threads.unwrap_or_default(),
             wave_size: self.wave_size,

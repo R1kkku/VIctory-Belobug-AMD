@@ -89,7 +89,11 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     }
     let mut s = Shader::new(false);
     s.geometry = Some(Geometry {
+        input_primitive: 3,
+        output_topology: 5,
+        stream_mask: 1,
         max_vertices: VERTICES,
+        instances: 1,
     });
     s.inputs = outputs.clone();
     // The primitive id the pixel shader declares, as one more output.

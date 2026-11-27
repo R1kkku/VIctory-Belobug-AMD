@@ -1102,6 +1102,13 @@ impl<'a> Lanes<'a> {
                 let r = self.b.or(a, q);
                 (r, Some(r))
             }
+            "bfm"
+                if exec_out.is_some()
+                    && matches!(src.get(1), Some(Operand::Const(128) | Operand::Literal(0)))
+                    && self.is_merged_wave_count(inst, src.first()) =>
+            {
+                (Bool::TRUE, None)
+            }
             "cselect" => {
                 let (a, c) = (arg(0, self)?, arg(1, self)?);
                 let scc = inst.read(Reg::Scc)?;
@@ -1125,6 +1132,63 @@ impl<'a> Lanes<'a> {
             derived,
             scc,
         })
+    }
+
+    /// Whether `op` holds the active thread count of a merged-wave subgroup
+    /// extracted from entry `s3` (`s_bfe_i32` / `s_bfe_u32 _, s3, _`).
+    fn is_merged_wave_count(&self, inst: &Inst, op: Option<&Operand>) -> bool {
+        let Some(&Operand::Scalar { code, .. }) = op else {
+            return false;
+        };
+        if code == NULL {
+            return false;
+        }
+        let Some(mut val) = inst.read(Reg::S(code)) else {
+            return false;
+        };
+        for _ in 0..8 {
+            let Some(&(b, i)) = self.defs.get(&val) else {
+                return false;
+            };
+            let def = &self.p.blocks[b].insts[i];
+            if def.name() == "s_mov_b32"
+                && let Fields::Sop { src, .. } = &def.fields
+                && let Some(&Operand::Scalar { code: s, .. }) = src.first()
+                && s != NULL
+                && let Some(next) = def.read(Reg::S(s))
+            {
+                val = next;
+                continue;
+            }
+            if !matches!(def.name(), "s_bfe_i32" | "s_bfe_u32") {
+                return false;
+            }
+            let Fields::Sop { src, .. } = &def.fields else {
+                return false;
+            };
+            // GFX10 MERGED_WAVE_INFO in s3 holds wave counts in bits 0..7 and 8..15.
+            if !matches!(
+                src.get(1),
+                Some(Operand::Literal(0x0008_0008 | 0x0008_0000))
+            ) {
+                return false;
+            }
+            let Some(&Operand::Scalar { code: s, .. }) = src.first() else {
+                return false;
+            };
+            if s == NULL {
+                return false;
+            }
+            let Some(bfe_src) = def.read(Reg::S(s)) else {
+                return false;
+            };
+            return self
+                .p
+                .inputs
+                .iter()
+                .any(|&(r, v)| r == Reg::S(3) && v == bfe_src);
+        }
+        false
     }
 
     /// Whether SCC value `scc` is clear wherever it is read: the instruction before an
@@ -1886,5 +1950,43 @@ mod tests {
                 .any(|&e| matches!(s.bools.support(e)[..], [Atom::Lane(_)])),
             "{edges:?}"
         );
+    }
+
+    #[test]
+    fn gs_merged_wave_exec_setup_folds_to_true() {
+        let p = build(
+            &[
+                0x9400_FF03,
+                0x0008_0008, // s_bfe_i32 s0, s3, lit(0x00080008)
+                0x92FE_8000, // s_bfm_b64 exec, s0, 0
+                0xBF06_C000, // s_cmp_eq_u32 s0, 64
+                0x85FE_7EC1, // s_cselect_b64 exec, -1, exec
+                0x7E00_0280, // v_mov_b32 v0, 0
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let bfm_exec = p.blocks[0].insts[1].write(Reg::S(EXEC)).unwrap();
+        let cselect_exec = p.blocks[0].insts[3].write(Reg::S(EXEC)).unwrap();
+        assert_eq!(s.masks.get(&bfm_exec), Some(&Bool::TRUE));
+        assert_eq!(s.masks.get(&cselect_exec), Some(&Bool::TRUE));
+        assert_eq!(s.guards[0][4], None);
+    }
+
+    #[test]
+    fn non_merged_wave_bfe_on_s3_does_not_fold_bfm_exec() {
+        let p = build(
+            &[
+                0x9400_FF03,
+                0x0004_0010, // s_bfe_i32 s0, s3, lit(0x00040010)
+                0x92FE_8000, // s_bfm_b64 exec, s0, 0
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let bfm_exec = p.blocks[0].insts[1].write(Reg::S(EXEC)).unwrap();
+        assert_ne!(s.masks.get(&bfm_exec), Some(&Bool::TRUE));
     }
 }

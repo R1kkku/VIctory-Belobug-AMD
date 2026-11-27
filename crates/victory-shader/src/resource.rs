@@ -155,6 +155,9 @@ pub struct Resources {
     /// Every `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`: where
     /// its nodes are.
     pub bvh: Vec<(Site, BvhNodes)>,
+    /// Geometry stage: `s_load_dword` from internal hardware SGPRs `s[8:9]`
+    /// (GS-VS on-chip LDS ring base), not a user descriptor.
+    pub gs_ring_loads: Vec<Site>,
 }
 
 /// Where a ray-tracing node test ([`crate::bvh`]) reads its nodes. Its
@@ -298,11 +301,16 @@ pub fn track(
                     soffset,
                     ..
                 } if inst.name().contains("_load_") || inst.name().contains("_store_") => {
-                    let address = t
-                        .smem_address(inst, base, *offset, soffset)
-                        .or_else(|why| t.by_address(why))
-                        .map_err(fail)?;
-                    out.scalar.push((site, address));
+                    match t.smem_address(inst, base, *offset, soffset) {
+                        Ok(address) => out.scalar.push((site, address)),
+                        Err(why) if t.is_gs_ring_load(inst, base, why) => {
+                            out.gs_ring_loads.push(site);
+                        }
+                        Err(why) => {
+                            let address = t.by_address(why).map_err(fail)?;
+                            out.scalar.push((site, address));
+                        }
+                    }
                 }
                 Fields::Flat {
                     addr,
@@ -1111,6 +1119,37 @@ impl<'a> Tracer<'a> {
         }
         extra.offset = extra.offset.wrapping_add(offset as u32);
         self.address(lo, hi, extra)
+    }
+
+    /// Whether `inst` is a GS-stage `s_load_dword` reading from the internal
+    /// hardware SGPRs `s[8:9]` (GS-VS on-chip LDS ring base), when neither
+    /// `s8` nor `s9` is bound to a root parameter in `layout`.
+    fn is_gs_ring_load(&self, inst: &Inst, base: &Operand, why: &str) -> bool {
+        if self.stage != HwStage::Gs
+            || inst.name() != "s_load_dword"
+            || why != "an address in an SGPR that is no root parameter"
+            || self.param_of(Reg::S(8)).is_some()
+            || self.param_of(Reg::S(9)).is_some()
+        {
+            return false;
+        }
+        let Operand::Scalar { code, .. } = *base else {
+            return false;
+        };
+        let (Some(lo_val), Some(hi_val)) = (inst.read(Reg::S(code)), inst.read(Reg::S(code + 1)))
+        else {
+            return false;
+        };
+        let is_entry = |t, reg| matches!(t, Term::Value(v) if self.inputs[v.0 as usize] == Some(reg));
+        if !is_entry(self.origin(lo_val), Reg::S(8)) {
+            return false;
+        }
+        let hi = self.origin(hi_val);
+        is_entry(hi, Reg::S(9))
+            || matches!(hi, Term::Value(v) if self.sop2(v, &["s_and_b32"]).is_some_and(|(_, [a, b])| {
+                is_entry(a, Reg::S(9)) && matches!(b, Term::Const(_))
+                    || is_entry(b, Reg::S(9)) && matches!(a, Term::Const(_))
+            }))
     }
 
     /// The source of the descriptor operand `op` of `inst`, in block `at`.
@@ -4060,5 +4099,25 @@ pub(crate) mod tests {
         assert_eq!(table_offset(&r, other), 0x20);
         assert_eq!(r.waterfall.compares.len(), 2);
         assert_eq!(r.waterfall.reads.len(), 4);
+    }
+
+    #[test]
+    fn gs_ring_load_from_internal_s8_s9_is_recorded() {
+        let words = [
+            0x8701_FF09,
+            0x0000_00FF, // s_and_b32 s1, s9, lit(0x000000ff)
+            0xBE80_0308, // s_mov_b32 s0, s8
+            0xF400_0000,
+            0xFA00_00B8, // s_load_dword s0, s[0:1], 0x0000b8
+            S_ENDPGM,
+        ];
+        // ImmediateSampler with sgprs: 0 at user_data: 0 does not occupy s8/s9.
+        let layout = [
+            param(RootType::ImmediateSampler, 0, 0),
+            param(RootType::Table, 8, 1),
+        ];
+        let r = track_words(&words, &layout, HwStage::Gs);
+        assert_eq!(r.gs_ring_loads, vec![(0, 2)]);
+        assert!(r.scalar.is_empty());
     }
 }

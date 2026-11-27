@@ -86,8 +86,16 @@ enum Stop {
     Fail(ShaderError),
 }
 
+#[cfg(test)]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    lower_counted(parts, counted_in_threads(parts))
+    lower_with_geometry(parts, None)
+}
+
+pub(crate) fn lower_with_geometry(
+    parts: &Parts,
+    geometry: Option<super::shader::Geometry>,
+) -> Result<Lowered, ShaderError> {
+    lower_inner(parts, counted_in_threads(parts), geometry)
 }
 
 /// Whether the title dispatches the program by a count of threads whose last
@@ -110,10 +118,19 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// [`lower`]; `counted`: the lanes past a dispatch's count of threads leave
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
+#[cfg(test)]
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    lower_inner(parts, counted, None)
+}
+
+fn lower_inner(
+    parts: &Parts,
+    counted: bool,
+    geometry: Option<super::shader::Geometry>,
+) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        match Lower::new(parts, &bad, geometry).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -394,6 +411,26 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Geometry: output values staged by `(vertex, (row, col))` as `(write_block, Val)` until `s_sendmsg`.
+    gs_pending: HashMap<u32, HashMap<(u32, u32), (usize, Val)>>,
+    /// Geometry: index of the next vertex to emit on `s_sendmsg`.
+    gs_emit_idx: u32,
+}
+
+/// Whether `target` lies on a CFG cycle (reachable from its own successors).
+fn block_in_loop(p: &Program, target: usize) -> bool {
+    let mut visited = vec![false; p.blocks.len()];
+    let mut stack = p.blocks[target].exit.successors();
+    while let Some(next) = stack.pop() {
+        if next == target {
+            return true;
+        }
+        if !visited[next] {
+            visited[next] = true;
+            stack.extend(p.blocks[next].exit.successors());
+        }
+    }
+    false
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1794,7 +1831,11 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+    fn new(
+        x: &'a Parts<'a>,
+        bad: &'a HashMap<Value, Why>,
+        geometry: Option<super::shader::Geometry>,
+    ) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -1803,6 +1844,7 @@ impl<'a> Lower<'a> {
             }
         }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
+        s.geometry = geometry;
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
@@ -2123,7 +2165,7 @@ impl<'a> Lower<'a> {
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
-                HwStage::Ps | HwStage::Vs => MaskData::Host,
+                HwStage::Ps | HwStage::Vs | HwStage::Gs => MaskData::Host,
                 _ => MaskData::None,
             },
             mask_ok: false,
@@ -2147,6 +2189,8 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            gs_pending: HashMap::new(),
+            gs_emit_idx: 0,
         }
     }
 
@@ -2908,6 +2952,10 @@ impl<'a> Lower<'a> {
                     None if n >= crate::ir::PARKED => Val::I32(self.s.m.i32(0)),
                     // No wave overlaps this one (see `ordered_section`).
                     None if self.pops_collision(v) => Val::I32(self.s.m.i32(0)),
+                    // Geometry shader hardware entry SGPRs (ESGS/GSVS ring offsets, etc.).
+                    None if self.x.native.stage == HwStage::Gs && matches!(n, 2 | 8 | 9) => {
+                        Val::I32(self.s.m.i32(0))
+                    }
                     None => Val::Missing("a hardware SGPR input"),
                 },
                 Reg::Scc => Val::Missing("SCC on entry"),
@@ -2978,6 +3026,10 @@ impl<'a> Lower<'a> {
                 };
                 let n = self.s.m.i32(self.x.mesh_stride);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
+            }
+            Input::MergedWaveInfo if self.s.geometry.is_some() => {
+                // Geometry: bits 8..15 hold the active thread count of the merged wave.
+                return Val::I32(self.s.m.i32(self.wave() << 8));
             }
             Input::MergedWaveInfo => {
                 // shortcut: only the wave index (bits 24-27) is set; the
@@ -3065,6 +3117,12 @@ impl<'a> Lower<'a> {
 
     /// An input element's channel as declared (16-bit ones as 32-bit floats).
     fn load_any_input(&mut self, id: usize, col: u8) -> Val {
+        Val::I32(self.load_input_at(id, col, None))
+    }
+
+    /// Emits `dx.op.loadInput` for element `id`, channel `col`, optional GS `vertex`,
+    /// returning the i32-bitcast value.
+    fn load_input_at(&mut self, id: usize, col: u8, vertex: Option<u32>) -> V {
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let (int, bit) = (e.comp != 9, e.comp == 1);
@@ -3083,11 +3141,15 @@ impl<'a> Lower<'a> {
             ".f32"
         };
         let entry = self.s.entry;
+        let vert = match vertex {
+            Some(v) => self.s.m.i32(v),
+            None => self.s.m.undef(self.s.t.i32),
+        };
         let args = [
             self.s.m.i32(id as u32),
             self.s.m.i32(0),
             self.s.m.i8(col),
-            self.s.m.undef(self.s.t.i32),
+            vert,
         ];
         let v = self.s.op(
             entry,
@@ -3098,12 +3160,11 @@ impl<'a> Lower<'a> {
             &args,
         );
         if bit {
-            let z = self.s.m.cast(entry, Cast::ZExt, v, self.s.t.i32);
-            Val::I32(z)
+            self.s.m.cast(entry, Cast::ZExt, v, self.s.t.i32)
         } else if int {
-            Val::I32(v)
+            v
         } else {
-            Val::I32(self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.i32))
+            self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.i32)
         }
     }
 
@@ -5582,6 +5643,90 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
         }
+        if let Some(loads) = self.x.io.gs_loads.get(&(b, i)).cloned() {
+            let Some(g) = self.s.geometry else {
+                return Err("a geometry load outside a geometry shader");
+            };
+            let reg = dst_reg.ok_or("a geometry input load without a destination")?;
+            for (k, &(vertex, byte_off)) in loads.iter().enumerate() {
+                if vertex >= g.input_primitive {
+                    return Err("a geometry input vertex out of range");
+                }
+                let abs_col = ((byte_off % 16) / 4) as u8;
+                let (id, col) = u8::try_from(byte_off / 16)
+                    .ok()
+                    .and_then(|row| self.find_input(row, abs_col))
+                    .ok_or("a geometry input the signature lacks")?;
+                let val = self.load_input_at(id, col, Some(vertex));
+                self.write(inst, Reg::V(reg + k as u8), val, guard);
+            }
+            return Ok(());
+        }
+        if let Some(stores) = self.x.io.gs_stores.get(&(b, i)).cloned() {
+            let Some(geom) = self.s.geometry else {
+                return Err("a geometry store outside a geometry shader");
+            };
+            if block_in_loop(self.x.p, b) {
+                return Err("geometry output in a loop");
+            }
+            let vertex_dwords = self
+                .s
+                .outputs
+                .iter()
+                .filter_map(|e| e.row)
+                .map(|r| r + 1)
+                .max()
+                .unwrap_or(0)
+                * 4;
+            if vertex_dwords == 0 {
+                return Ok(());
+            }
+            let mut vals = Vec::new();
+            for op in data {
+                let Operand::Vector { dwords, .. } = *op else {
+                    return Err("a geometry store without vector data");
+                };
+                vals.extend(self.vgprs(inst, op, dwords)?);
+            }
+            for (val, &dw) in vals.into_iter().zip(&stores) {
+                let vert = dw / vertex_dwords;
+                if vert >= geom.max_vertices {
+                    return Err("geometry store past max_vertices");
+                }
+                let rem = dw % vertex_dwords;
+                let row = rem / 4;
+                let col = rem % 4;
+                if let Some(&(prev_b, _)) = self
+                    .gs_pending
+                    .get(&vert)
+                    .and_then(|m| m.get(&(row, col)))
+                    && prev_b != b
+                {
+                    return Err("geometry output across control-flow blocks");
+                }
+                let stored = match guard {
+                    Some(g) => {
+                        let old = match self
+                            .gs_pending
+                            .get(&vert)
+                            .and_then(|m| m.get(&(row, col)))
+                        {
+                            Some(&(_, Val::I32(v))) => v,
+                            _ => self.s.m.i32(0),
+                        };
+                        let v = self.s.m.select(self.cur, g, val, old);
+                        self.s.m.tag(v, Tag::Guard);
+                        v
+                    }
+                    None => val,
+                };
+                self.gs_pending
+                    .entry(vert)
+                    .or_default()
+                    .insert((row, col), (b, Val::I32(stored)));
+            }
+            return Ok(());
+        }
         if self.s.lds_dwords == 0 {
             return Err("LDS the program does not allocate");
         }
@@ -5903,6 +6048,7 @@ impl<'a> Lower<'a> {
             || name.contains("store")
             || name.contains("atomic")
             || name == "s_barrier"
+            || name == "s_sendmsg"
             || matches!(inst.fields, Fields::Ds { .. })
                 && !(name.starts_with("ds_read")
                     || name.starts_with("ds_swizzle")
@@ -5953,6 +6099,9 @@ impl<'a> Lower<'a> {
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
                 Ok(())
             }
+            Fields::Sopp { imm } if name == "s_sendmsg" && self.s.geometry.is_some() => {
+                self.sendmsg_gs(b, i, *imm)
+            }
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => self.smem(inst, (b, i)),
             Fields::Valu(_) if name.starts_with("v_interp_") => self.interp(inst, (b, i)),
@@ -5987,6 +6136,94 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// Geometry shader `s_sendmsg` (`MSG_GS` / `MSG_GS_DONE`): flushes staged
+    /// vertex outputs and emits `emitStream` / `cutStream`.
+    fn sendmsg_gs(&mut self, b: usize, i: usize, imm: u16) -> Result<(), Why> {
+        let Some(geom) = self.s.geometry else {
+            return Ok(());
+        };
+        let msg = imm & 0xF;
+        let op = (imm >> 4) & 7;
+        let stream = (imm >> 8) & 3;
+        if !matches!(msg, 2 | 3) {
+            return Ok(());
+        }
+        if !matches!(op, 0..=3) {
+            return Err("an unsupported GS s_sendmsg op");
+        }
+        if op == 0 {
+            return Ok(());
+        }
+        if stream != 0 {
+            return Err("non-zero geometry output stream");
+        }
+        if block_in_loop(self.x.p, b) {
+            return Err("geometry emit in a loop");
+        }
+        if matches!(op, 2 | 3) && self.gs_emit_idx >= geom.max_vertices {
+            return Err("geometry emit past max_vertices");
+        }
+        let guard = self.guard(b, i)?;
+        let at = self.begin_guarded(guard);
+        if matches!(op, 2 | 3) {
+            let v = self.gs_emit_idx;
+            self.gs_emit_idx += 1;
+            let map = self.gs_pending.remove(&v).unwrap_or_default();
+            if map.values().any(|&(written_b, _)| written_b != b) {
+                return Err("geometry output across control-flow blocks");
+            }
+            for id in 0..self.s.outputs.len() {
+                let (row, col_base, cols, comp) = {
+                    let e = &self.s.outputs[id];
+                    (e.row, e.col, e.cols, e.comp)
+                };
+                for c in 0..cols {
+                    let val_i32 =
+                        match row.and_then(|r| map.get(&(r, u32::from(col_base + c)))) {
+                            Some(&(_, Val::I32(v))) => v,
+                            _ => self.s.m.i32(0),
+                        };
+                    self.s.outputs[id].usage |= 1 << c;
+                    let (suffix, x) = match comp {
+                        9 => (".f32", self.as_float(val_i32)),
+                        1 => (
+                            ".i1",
+                            self.s.m.cast(self.cur, Cast::Trunc, val_i32, self.s.t.i1),
+                        ),
+                        _ => (".i32", val_i32),
+                    };
+                    let args = [
+                        self.s.m.i32(id as u32),
+                        self.s.m.i32(0),
+                        self.s.m.i8(c),
+                        x,
+                    ];
+                    let void = self.s.t.void;
+                    self.s.op(
+                        self.cur,
+                        &format!("storeOutput{suffix}"),
+                        Attr::NoUnwind,
+                        void,
+                        5,
+                        &args,
+                    );
+                }
+            }
+            let stream_id = self.s.m.i8(stream as u8);
+            let void = self.s.t.void;
+            self.s
+                .op(self.cur, "emitStream", Attr::NoUnwind, void, 97, &[stream_id]);
+        }
+        if matches!(op, 1 | 3) {
+            let stream_id = self.s.m.i8(stream as u8);
+            let void = self.s.t.void;
+            self.s
+                .op(self.cur, "cutStream", Attr::NoUnwind, void, 98, &[stream_id]);
+        }
+        self.end_guarded(at, &[]);
+        Ok(())
     }
 
     /// Writes to buffers made before are seen, by every group, before those made after.
@@ -6708,6 +6945,26 @@ impl<'a> Lower<'a> {
         };
         self.root_copy = None;
         let name = inst.name();
+        if self.x.res.gs_ring_loads.contains(&site) {
+            if let Some(Operand::Scalar { code, .. }) = *data {
+                let count = match name
+                    .strip_prefix("s_load_dword")
+                    .or_else(|| name.strip_prefix("s_buffer_load_dword"))
+                {
+                    Some("") => 1u8,
+                    Some("x2") => 2,
+                    Some("x4") => 4,
+                    Some("x8") => 8,
+                    Some("x16") => 16,
+                    _ => 1,
+                };
+                for k in 0..count {
+                    let z = self.s.m.i32(0);
+                    self.write(inst, Reg::S(code + k), z, None);
+                }
+            }
+            return Ok(());
+        }
         if let Some(a) = self.scalar.get(&site).copied().filter(|a| a.param == CODE) {
             return self.code_smem(inst, a);
         }
